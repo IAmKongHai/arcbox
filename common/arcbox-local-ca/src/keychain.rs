@@ -55,11 +55,16 @@ impl KeychainAuthority {
         Self::is_keychain_unlocked(&keychain)
     }
 
-    fn require_default_keychain_unlocked() -> Result<(), Error> {
-        if !Self::default_keychain_is_unlocked()? {
+    pub(crate) fn require_keychain_unlocked(keychain: &SecKeychain) -> Result<(), Error> {
+        if !Self::is_keychain_unlocked(keychain)? {
             return Err(Error::KeychainLocked);
         }
         Ok(())
+    }
+
+    fn require_default_keychain_unlocked() -> Result<(), Error> {
+        let keychain = SecKeychain::default()?;
+        Self::require_keychain_unlocked(&keychain)
     }
 
     /// Opens or creates the profile's key and certificate in the user's keychain.
@@ -133,6 +138,16 @@ impl KeychainAuthority {
 
     /// Signs a verified CSR after the caller authorizes its DNS name against current host ownership.
     pub fn sign(&self, csr: &VerifiedCertificateRequest) -> Result<Vec<u8>, Error> {
+        let keychain = SecKeychain::default()?;
+        self.sign_with_keychain(csr, &keychain)
+    }
+
+    pub(crate) fn sign_with_keychain(
+        &self,
+        csr: &VerifiedCertificateRequest,
+        keychain: &SecKeychain,
+    ) -> Result<Vec<u8>, Error> {
+        Self::require_keychain_unlocked(keychain)?;
         request::sign_request(
             csr,
             &self.issuer,

@@ -3,7 +3,10 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use arcbox_connect::v1::{LocalHttpsStatus, local_https_status::TrustState};
+use arcbox_connect::v1::{
+    LocalHttpsStatus,
+    local_https_status::{CertificateState, TrustState},
+};
 use arcbox_constants::paths::guest::{TLS, TLS_CA_CERT};
 use arcbox_core::local_https::Status;
 use arcbox_local_ca::{KeychainAuthority, PublicAuthority, Publication};
@@ -29,6 +32,67 @@ fn record_disabled(state: &arcbox_api::SetupState) {
         message: DISABLED_MESSAGE.into(),
         ..Default::default()
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollLog {
+    None,
+    Warn { retry_secs: u64 },
+    Debug { retry_secs: u64 },
+    Recovered,
+}
+
+fn classify_poll_status(
+    retry: &mut retry::RetryState,
+    status: &LocalHttpsStatus,
+) -> (Duration, PollLog) {
+    if status.trust_state == TrustState::Error {
+        let decision = retry.record_failure(&status.message);
+        let retry_secs = decision.delay.as_secs();
+        let log = if decision.should_warn {
+            PollLog::Warn { retry_secs }
+        } else {
+            PollLog::Debug { retry_secs }
+        };
+        (decision.delay, log)
+    } else if status.certificate_state == CertificateState::Missing {
+        // Reached when another process holds `operation.lock` (`OperationInProgress`)
+        // before any CA exists in Keychain: recheck after the standard interval without
+        // logging false recovery or clearing duplicate-warning suppression.
+        (STATUS_INTERVAL, PollLog::None)
+    } else if retry.record_success() {
+        (STATUS_INTERVAL, PollLog::Recovered)
+    } else {
+        (STATUS_INTERVAL, PollLog::None)
+    }
+}
+
+fn observe_poll_status(retry: &mut retry::RetryState, status: &LocalHttpsStatus) -> Duration {
+    let (delay, log) = classify_poll_status(retry, status);
+    match log {
+        PollLog::Warn { retry_secs } => {
+            tracing::warn!(
+                message = %status.message,
+                retry_secs,
+                "Local HTTPS setup unavailable; backing off"
+            );
+        }
+        PollLog::Debug { retry_secs } => {
+            tracing::debug!(
+                message = %status.message,
+                retry_secs,
+                "Local HTTPS setup still unavailable"
+            );
+        }
+        PollLog::Recovered => {
+            tracing::info!(
+                message = %status.message,
+                "Local HTTPS setup recovered"
+            );
+        }
+        PollLog::None => {}
+    }
+    delay
 }
 
 /// Keeps CA failures visible without preventing ordinary container startup.
@@ -61,31 +125,7 @@ pub fn prepare(ctx: &DaemonContext) {
                         (retry, STATUS_INTERVAL)
                     } else {
                         let status = refresh(&dir, &authority).await;
-                        let next_delay = if status.trust_state == TrustState::Error {
-                            let decision = retry.record_failure(&status.message);
-                            if decision.should_warn {
-                                tracing::warn!(
-                                    message = %status.message,
-                                    retry_secs = decision.delay.as_secs(),
-                                    "Local HTTPS setup unavailable; backing off"
-                                );
-                            } else {
-                                tracing::debug!(
-                                    message = %status.message,
-                                    retry_secs = decision.delay.as_secs(),
-                                    "Local HTTPS setup still unavailable"
-                                );
-                            }
-                            decision.delay
-                        } else {
-                            if retry.record_success() {
-                                tracing::info!(
-                                    message = %status.message,
-                                    "Local HTTPS setup recovered"
-                                );
-                            }
-                            STATUS_INTERVAL
-                        };
+                        let next_delay = observe_poll_status(&mut retry, &status);
                         if *state.current().local_https != status {
                             state.set_local_https(status);
                         }
@@ -486,5 +526,47 @@ mod tests {
         assert_eq!(current.local_https.message, DISABLED_MESSAGE);
         // Because the worker was never registered, rotation control stays unregistered.
         assert!(state.local_ca.register().is_ok());
+    }
+
+    #[test]
+    fn missing_certificate_during_operation_in_progress_does_not_falsely_recover_or_rewarn() {
+        let mut retry = retry::RetryState::new();
+        let locked = failed("default macOS Keychain is locked".into());
+        let in_progress_missing = LocalHttpsStatus {
+            trust_state: TrustState::Untrusted.into(),
+            certificate_state: CertificateState::Missing.into(),
+            message: "Start ArcBox once to create the local HTTPS certificate.".into(),
+            ..Default::default()
+        };
+        let ready = LocalHttpsStatus {
+            trust_state: TrustState::Untrusted.into(),
+            certificate_state: CertificateState::Valid.into(),
+            message: "Local HTTPS needs macOS authorization. Containers can run without it.".into(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            classify_poll_status(&mut retry, &locked),
+            (Duration::from_secs(5), PollLog::Warn { retry_secs: 5 })
+        );
+        // Transient `OperationInProgress` with no CA yet must not log recovery or reset `last_warned_error`.
+        assert_eq!(
+            classify_poll_status(&mut retry, &in_progress_missing),
+            (STATUS_INTERVAL, PollLog::None)
+        );
+        // When the lock clears and Keychain is still locked, it continues backing off at DEBUG.
+        assert_eq!(
+            classify_poll_status(&mut retry, &locked),
+            (Duration::from_secs(10), PollLog::Debug { retry_secs: 10 })
+        );
+        // Actual CA creation logs recovery once and resets the retry schedule.
+        assert_eq!(
+            classify_poll_status(&mut retry, &ready),
+            (STATUS_INTERVAL, PollLog::Recovered)
+        );
+        assert_eq!(
+            classify_poll_status(&mut retry, &ready),
+            (STATUS_INTERVAL, PollLog::None)
+        );
     }
 }

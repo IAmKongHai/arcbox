@@ -181,7 +181,7 @@ async fn opt_out_precedes_root_loader_failures() {
 
 #[tokio::test]
 async fn disabled_tls_config_skips_create_and_start_injection_without_warnings() {
-    let guest = guest::Guest::new_with_tls(metadata(), false).await;
+    let guest = guest::Guest::new_with_tls(metadata(), false);
     let body = r#"{"Id":"test","Warnings":null}"#;
     let response = Response::builder()
         .status(StatusCode::CREATED)
