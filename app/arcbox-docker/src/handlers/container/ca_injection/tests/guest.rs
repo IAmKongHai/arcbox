@@ -54,10 +54,12 @@ impl Drop for Guest {
 
 impl Guest {
     pub async fn new(metadata: serde_json::Value) -> Self {
-        Self::new_with_tls(metadata, true).await
+        let guest = Self::new_with_tls(metadata, true);
+        tokio::task::yield_now().await;
+        guest
     }
 
-    pub async fn new_with_tls(metadata: serde_json::Value, tls_enabled: bool) -> Self {
+    pub fn new_with_tls(metadata: serde_json::Value, tls_enabled: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("docker.sock");
         let listener = UnixListener::bind(&socket).unwrap();

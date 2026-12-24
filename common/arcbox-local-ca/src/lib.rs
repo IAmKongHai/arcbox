@@ -156,6 +156,10 @@ const ERR_SEC_AUTH_FAILED: isize = -25293;
 const ERR_SEC_INTERACTION_NOT_ALLOWED: isize = -25308;
 #[cfg(target_os = "macos")]
 const ERR_SEC_INTERACTION_REQUIRED: isize = -25337;
+/// Returned by `SecKeyCreateSignature` (`errAuthorizationInternal`) when a file
+/// Keychain is locked while `SecKeychainSetUserInteractionAllowed(false)` is active.
+#[cfg(target_os = "macos")]
+const ERR_AUTHORIZATION_INTERNAL: isize = -60008;
 
 #[cfg(target_os = "macos")]
 fn classify_cf_error(
@@ -168,7 +172,8 @@ fn classify_cf_error(
         && (matches!(
             code,
             ERR_SEC_INTERACTION_NOT_ALLOWED | ERR_SEC_INTERACTION_REQUIRED
-        ) || (code == ERR_SEC_AUTH_FAILED && keychain_unlocked == Some(false)))
+        ) || (matches!(code, ERR_SEC_AUTH_FAILED | ERR_AUTHORIZATION_INTERNAL)
+            && keychain_unlocked == Some(false)))
     {
         return Error::KeychainLocked;
     }
@@ -180,9 +185,10 @@ impl From<core_foundation::error::CFError> for Error {
     fn from(error: core_foundation::error::CFError) -> Self {
         let domain = error.domain().to_string();
         let code = error.code();
-        let keychain_unlocked = (domain == OS_STATUS_ERROR_DOMAIN && code == ERR_SEC_AUTH_FAILED)
-            .then(|| KeychainAuthority::default_keychain_is_unlocked().ok())
-            .flatten();
+        let keychain_unlocked = (domain == OS_STATUS_ERROR_DOMAIN
+            && matches!(code, ERR_SEC_AUTH_FAILED | ERR_AUTHORIZATION_INTERNAL))
+        .then(|| KeychainAuthority::default_keychain_is_unlocked().ok())
+        .flatten();
         classify_cf_error(&domain, code, keychain_unlocked, &error.to_string())
     }
 }
@@ -202,27 +208,25 @@ mod cf_error_tests {
                 Error::KeychainLocked
             ));
         }
-        assert!(matches!(
-            classify_cf_error(
-                OS_STATUS_ERROR_DOMAIN,
-                ERR_SEC_AUTH_FAILED,
-                Some(false),
-                "failed to generate CDSA key"
+        for (code, desc) in [
+            (ERR_SEC_AUTH_FAILED, "failed to generate CDSA key"),
+            (
+                ERR_AUTHORIZATION_INTERNAL,
+                "Unable to obtain authorization for this operation",
             ),
-            Error::KeychainLocked
-        ));
-        for unlocked in [Some(true), None] {
-            match classify_cf_error(
-                OS_STATUS_ERROR_DOMAIN,
-                ERR_SEC_AUTH_FAILED,
-                unlocked,
-                "failed to generate CDSA key",
-            ) {
-                Error::Security(message) => {
-                    assert!(message.contains("failed to generate CDSA key"));
-                    assert!(message.contains("code=-25293"));
+        ] {
+            assert!(matches!(
+                classify_cf_error(OS_STATUS_ERROR_DOMAIN, code, Some(false), desc),
+                Error::KeychainLocked
+            ));
+            for unlocked in [Some(true), None] {
+                match classify_cf_error(OS_STATUS_ERROR_DOMAIN, code, unlocked, desc) {
+                    Error::Security(message) => {
+                        assert!(message.contains(desc));
+                        assert!(message.contains(&format!("code={code}")));
+                    }
+                    other => panic!("expected Error::Security, got {other:?}"),
                 }
-                other => panic!("expected Error::Security, got {other:?}"),
             }
         }
         assert!(matches!(
