@@ -13,9 +13,23 @@ use tokio_util::sync::CancellationToken;
 use crate::context::DaemonContext;
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
+const DISABLED_MESSAGE: &str = "Local HTTPS is disabled by configuration ([tls] enabled = false).";
 
 mod retry;
 mod rotation;
+
+/// Publishes an explicit disabled status when `[tls] enabled = false`.
+pub fn mark_disabled(ctx: &DaemonContext) {
+    record_disabled(&ctx.setup_state);
+}
+
+fn record_disabled(state: &arcbox_api::SetupState) {
+    state.set_local_https(LocalHttpsStatus {
+        trust_state: TrustState::Unavailable.into(),
+        message: DISABLED_MESSAGE.into(),
+        ..Default::default()
+    });
+}
 
 /// Keeps CA failures visible without preventing ordinary container startup.
 pub fn prepare(ctx: &DaemonContext) {
@@ -461,5 +475,16 @@ mod tests {
 
         shutdown.cancel();
         task.await.unwrap();
+    }
+
+    #[test]
+    fn disabled_tls_reports_unavailable_status_without_registering_ca_worker() {
+        let state = SetupState::new();
+        record_disabled(&state);
+        let current = state.current();
+        assert_eq!(current.local_https.trust_state, TrustState::Unavailable);
+        assert_eq!(current.local_https.message, DISABLED_MESSAGE);
+        // Because the worker was never registered, rotation control stays unregistered.
+        assert!(state.local_ca.register().is_ok());
     }
 }

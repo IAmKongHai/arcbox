@@ -41,7 +41,7 @@ const UNAVAILABLE: &str =
     "ArcBox CA injection is pending: the current, valid public CA is not published.";
 
 pub(super) async fn after_create(state: &AppState, response: Response) -> Result<Response> {
-    if response.status() != StatusCode::CREATED {
+    if response.status() != StatusCode::CREATED || !state.runtime.config().tls.enabled {
         return Ok(response);
     }
     let (mut parts, body) = response.into_parts();
@@ -135,6 +135,9 @@ pub(super) async fn proxy_start(
 }
 
 pub(super) async fn reconcile(state: &AppState, id: &str) -> Result<Vec<String>> {
+    if !state.runtime.config().tls.enabled {
+        return Ok(Vec::new());
+    }
     let tls_dir = state.runtime.config().data_dir.join("tls");
     let published = tokio::fs::read(tls_dir.join("ca.pem")).await;
     let result = reconcile_with_root(state, id, move || match published {
