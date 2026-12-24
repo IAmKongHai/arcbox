@@ -117,6 +117,12 @@ pub enum Error {
     /// A request violates the host's certificate policy.
     #[error("invalid certificate request: {0}")]
     InvalidRequest(&'static str),
+    /// The user's default macOS Keychain is locked while user interaction is disabled.
+    #[cfg(target_os = "macos")]
+    #[error(
+        "default macOS Keychain is locked (unlock the login Keychain in a GUI session or disable local HTTPS with `[tls] enabled = false`)"
+    )]
+    KeychainLocked,
     /// A Keychain operation failed. No file-backed key is substituted.
     #[cfg(target_os = "macos")]
     #[error("keychain: {0}")]
@@ -143,8 +149,90 @@ impl Error {
 }
 
 #[cfg(target_os = "macos")]
+const OS_STATUS_ERROR_DOMAIN: &str = "NSOSStatusErrorDomain";
+#[cfg(target_os = "macos")]
+const ERR_SEC_AUTH_FAILED: isize = -25293;
+#[cfg(target_os = "macos")]
+const ERR_SEC_INTERACTION_NOT_ALLOWED: isize = -25308;
+#[cfg(target_os = "macos")]
+const ERR_SEC_INTERACTION_REQUIRED: isize = -25337;
+
+#[cfg(target_os = "macos")]
+fn classify_cf_error(
+    domain: &str,
+    code: isize,
+    keychain_unlocked: Option<bool>,
+    description: &str,
+) -> Error {
+    if domain == OS_STATUS_ERROR_DOMAIN
+        && (matches!(
+            code,
+            ERR_SEC_INTERACTION_NOT_ALLOWED | ERR_SEC_INTERACTION_REQUIRED
+        ) || (code == ERR_SEC_AUTH_FAILED && keychain_unlocked == Some(false)))
+    {
+        return Error::KeychainLocked;
+    }
+    Error::Security(format!("{description} (domain={domain}, code={code})"))
+}
+
+#[cfg(target_os = "macos")]
 impl From<core_foundation::error::CFError> for Error {
     fn from(error: core_foundation::error::CFError) -> Self {
-        Self::Security(error.to_string())
+        let domain = error.domain().to_string();
+        let code = error.code();
+        let keychain_unlocked = (domain == OS_STATUS_ERROR_DOMAIN && code == ERR_SEC_AUTH_FAILED)
+            .then(|| KeychainAuthority::default_keychain_is_unlocked().ok())
+            .flatten();
+        classify_cf_error(&domain, code, keychain_unlocked, &error.to_string())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod cf_error_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_locked_keychain_osstatus_codes_and_preserves_other_diagnostics() {
+        for code in [
+            ERR_SEC_INTERACTION_NOT_ALLOWED,
+            ERR_SEC_INTERACTION_REQUIRED,
+        ] {
+            assert!(matches!(
+                classify_cf_error(OS_STATUS_ERROR_DOMAIN, code, None, "interaction disallowed"),
+                Error::KeychainLocked
+            ));
+        }
+        assert!(matches!(
+            classify_cf_error(
+                OS_STATUS_ERROR_DOMAIN,
+                ERR_SEC_AUTH_FAILED,
+                Some(false),
+                "failed to generate CDSA key"
+            ),
+            Error::KeychainLocked
+        ));
+        for unlocked in [Some(true), None] {
+            match classify_cf_error(
+                OS_STATUS_ERROR_DOMAIN,
+                ERR_SEC_AUTH_FAILED,
+                unlocked,
+                "failed to generate CDSA key",
+            ) {
+                Error::Security(message) => {
+                    assert!(message.contains("failed to generate CDSA key"));
+                    assert!(message.contains("code=-25293"));
+                }
+                other => panic!("expected Error::Security, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            classify_cf_error(
+                "CustomDomain",
+                ERR_SEC_INTERACTION_NOT_ALLOWED,
+                Some(false),
+                "other"
+            ),
+            Error::Security(_)
+        ));
     }
 }
