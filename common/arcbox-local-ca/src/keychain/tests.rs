@@ -3,6 +3,43 @@ use super::*;
 mod rotation;
 mod signing_identity;
 
+unsafe extern "C" {
+    fn SecKeychainLock(keychain: SecKeychainRef) -> core_foundation::base::OSStatus;
+    fn SecKeychainDelete(keychain_or_array: SecKeychainRef) -> core_foundation::base::OSStatus;
+}
+
+#[test]
+fn isolated_keychain_unlock_status_reflects_lock_and_unlock_transitions() {
+    use security_framework::os::macos::keychain::{CreateOptions, KeychainSettings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("isolated-status.keychain-db");
+    let mut keychain = CreateOptions::new()
+        .password("arcbox-status-test")
+        .create(&path)
+        .unwrap();
+    struct DeleteOnDrop(SecKeychain);
+    impl Drop for DeleteOnDrop {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` owns a valid `SecKeychainRef` created for this test.
+            let _ = unsafe { SecKeychainDelete(self.0.as_concrete_TypeRef()) };
+        }
+    }
+    keychain.set_settings(&KeychainSettings::new()).unwrap();
+    let mut guard = DeleteOnDrop(keychain);
+    let _no_ui = SecKeychain::disable_user_interaction().unwrap();
+
+    assert!(KeychainAuthority::is_keychain_unlocked(&guard.0).unwrap());
+
+    // SAFETY: `guard.0` owns a valid `SecKeychainRef` throughout the call.
+    let lock_code = unsafe { SecKeychainLock(guard.0.as_concrete_TypeRef()) };
+    assert_eq!(lock_code, errSecSuccess);
+    assert!(!KeychainAuthority::is_keychain_unlocked(&guard.0).unwrap());
+
+    guard.0.unlock(Some("arcbox-status-test")).unwrap();
+    assert!(KeychainAuthority::is_keychain_unlocked(&guard.0).unwrap());
+}
+
 #[test]
 fn identity_lookup_rejects_multiple_matches() {
     let certificate = authority::parameters()

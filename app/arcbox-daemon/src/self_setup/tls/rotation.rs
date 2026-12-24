@@ -80,9 +80,10 @@ async fn mutate<T: Send + 'static>(
         let message = format!("{error:#}");
         match error.downcast_ref::<arcbox_local_ca::Error>() {
             Some(arcbox_local_ca::Error::OperationInProgress) => ConnectError::aborted(message),
-            Some(arcbox_local_ca::Error::InvalidAuthority(_)) => {
-                ConnectError::failed_precondition(message)
-            }
+            Some(
+                arcbox_local_ca::Error::InvalidAuthority(_)
+                | arcbox_local_ca::Error::KeychainLocked,
+            ) => ConnectError::failed_precondition(message),
             _ => ConnectError::internal(message),
         }
     })

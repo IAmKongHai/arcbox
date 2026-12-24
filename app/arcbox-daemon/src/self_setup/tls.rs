@@ -14,6 +14,7 @@ use crate::context::DaemonContext;
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 
+mod retry;
 mod rotation;
 
 /// Keeps CA failures visible without preventing ordinary container startup.
@@ -31,21 +32,54 @@ pub fn prepare(ctx: &DaemonContext) {
         ..Default::default()
     });
     tokio::spawn(async move {
-        monitor(&shutdown, commands, |command| {
-            let dir = dir.clone();
-            let authority = authority.clone();
-            let state = Arc::clone(&state);
-            async move {
-                if let Some(command) = command {
-                    rotation::execute(&dir, &authority, &state, command).await;
-                } else {
-                    let status = refresh(&dir, &authority).await;
-                    if *state.current().local_https != status {
-                        state.set_local_https(status);
+        monitor_with_delay(
+            &shutdown,
+            commands,
+            retry::RetryState::new(),
+            |mut retry, command| {
+                let dir = dir.clone();
+                let authority = authority.clone();
+                let state = Arc::clone(&state);
+                async move {
+                    if let Some(command) = command {
+                        rotation::execute(&dir, &authority, &state, command).await;
+                        retry.reset();
+                        (retry, STATUS_INTERVAL)
+                    } else {
+                        let status = refresh(&dir, &authority).await;
+                        let next_delay = if status.trust_state == TrustState::Error {
+                            let decision = retry.record_failure(&status.message);
+                            if decision.should_warn {
+                                tracing::warn!(
+                                    message = %status.message,
+                                    retry_secs = decision.delay.as_secs(),
+                                    "Local HTTPS setup unavailable; backing off"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    message = %status.message,
+                                    retry_secs = decision.delay.as_secs(),
+                                    "Local HTTPS setup still unavailable"
+                                );
+                            }
+                            decision.delay
+                        } else {
+                            if retry.record_success() {
+                                tracing::info!(
+                                    message = %status.message,
+                                    "Local HTTPS setup recovered"
+                                );
+                            }
+                            STATUS_INTERVAL
+                        };
+                        if *state.current().local_https != status {
+                            state.set_local_https(status);
+                        }
+                        (retry, next_delay)
                     }
                 }
-            }
-        })
+            },
+        )
         .await;
     });
 }
@@ -65,6 +99,11 @@ async fn refresh(
             let prepared = (|| -> Result<_> {
                 std::fs::create_dir_all(&dir)?;
                 arcbox_local_ca::remove_shared_private_key(&dir)?;
+                if let Some(existing) = active.as_ref()
+                    && can_reuse_active(&dir, existing)?
+                {
+                    return Ok((Arc::clone(existing), Publication::Published));
+                }
                 let authority = KeychainAuthority::open(&dir)?;
                 let publication = authority.publish(&dir)?;
                 Ok((Arc::new(authority), publication))
@@ -99,10 +138,19 @@ async fn refresh(
     inspect(dir).await
 }
 
+fn can_reuse_active(dir: &Path, existing: &KeychainAuthority) -> Result<bool> {
+    if !KeychainAuthority::default_keychain_is_unlocked()? {
+        return Err(arcbox_local_ca::Error::KeychainLocked.into());
+    }
+    if !is_published(dir, existing)? {
+        return Ok(false);
+    }
+    Ok(KeychainAuthority::existing_certificate(dir)?.as_deref() == Some(existing.public().der()))
+}
+
 fn is_published(dir: &Path, authority: &KeychainAuthority) -> Result<bool> {
-    let public = PublicAuthority::from_pem(authority.certificate_pem().as_bytes())?;
     match std::fs::read(dir.join(TLS_CA_CERT)) {
-        Ok(pem) => Ok(PublicAuthority::from_pem(&pem)?.der() == public.der()),
+        Ok(pem) => Ok(PublicAuthority::from_pem(&pem)?.der() == authority.public().der()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
@@ -145,21 +193,40 @@ async fn inspect(dir: &Path) -> LocalHttpsStatus {
     }
 }
 
+#[cfg(test)]
 async fn monitor<C, F: Future<Output = ()>>(
     shutdown: &CancellationToken,
-    mut commands: mpsc::Receiver<C>,
+    commands: mpsc::Receiver<C>,
     mut apply: impl FnMut(Option<C>) -> F,
 ) {
-    let mut interval = tokio::time::interval(STATUS_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    monitor_with_delay(shutdown, commands, (), |(), command| {
+        let future = apply(command);
+        async move {
+            future.await;
+            ((), STATUS_INTERVAL)
+        }
+    })
+    .await;
+}
+
+async fn monitor_with_delay<C, S, F: Future<Output = (S, Duration)>>(
+    shutdown: &CancellationToken,
+    mut commands: mpsc::Receiver<C>,
+    mut state: S,
+    mut apply: impl FnMut(S, Option<C>) -> F,
+) {
+    let mut next_delay = Duration::ZERO;
     loop {
+        let sleep = tokio::time::sleep(next_delay);
+        tokio::pin!(sleep);
         let command = tokio::select! {
+            biased;
             () = shutdown.cancelled() => return,
             Some(command) = commands.recv() => Some(command),
-            _ = interval.tick() => None,
+            () = &mut sleep => None,
         };
         // Finish accepted work before shutdown so blocking mutations retain their lock and result.
-        apply(command).await;
+        (state, next_delay) = apply(state, command).await;
     }
 }
 
@@ -339,6 +406,60 @@ mod tests {
         assert!(!task.is_finished());
         finish.send(()).unwrap();
         response.await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consecutive_failures_back_off_and_commands_reset_the_schedule() {
+        let shutdown = CancellationToken::new();
+        let (sender, commands) = mpsc::channel::<()>(1);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn({
+            let shutdown = shutdown.clone();
+            let polls = Arc::clone(&polls);
+            async move {
+                monitor_with_delay(
+                    &shutdown,
+                    commands,
+                    retry::RetryState::new(),
+                    |mut retry, command| {
+                        let delay = if command.is_some() {
+                            retry.reset();
+                            STATUS_INTERVAL
+                        } else {
+                            polls.fetch_add(1, Ordering::SeqCst);
+                            retry.record_failure("Keychain locked").delay
+                        };
+                        std::future::ready((retry, delay))
+                    },
+                )
+                .await;
+            }
+        });
+
+        tokio::task::yield_now().await;
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+        for (expected_polls, step_secs) in [(2, 5), (3, 10), (4, 20), (5, 40), (6, 60)] {
+            tokio::time::advance(Duration::from_secs(step_secs - 1)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(polls.load(Ordering::SeqCst), expected_polls - 1);
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(polls.load(Ordering::SeqCst), expected_polls);
+        }
+
+        // An explicit command runs immediately and resets the next poll back to 5s.
+        sender.send(()).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(polls.load(Ordering::SeqCst), 6);
+
+        tokio::time::advance(STATUS_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(polls.load(Ordering::SeqCst), 7);
+
+        shutdown.cancel();
         task.await.unwrap();
     }
 }
