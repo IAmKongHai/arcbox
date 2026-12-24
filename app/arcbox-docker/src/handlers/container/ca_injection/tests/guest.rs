@@ -54,6 +54,10 @@ impl Drop for Guest {
 
 impl Guest {
     pub async fn new(metadata: serde_json::Value) -> Self {
+        Self::new_with_tls(metadata, true).await
+    }
+
+    pub async fn new_with_tls(metadata: serde_json::Value, tls_enabled: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("docker.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -85,7 +89,7 @@ impl Guest {
             }
         });
         Self {
-            state: state(socket, directory.path()),
+            state: state_with_tls(socket, directory.path(), tls_enabled),
             data,
             _directory: directory,
             task,
@@ -94,11 +98,17 @@ impl Guest {
 }
 
 pub(super) fn state(socket: PathBuf, directory: &Path) -> AppState {
+    state_with_tls(socket, directory, true)
+}
+
+pub(super) fn state_with_tls(socket: PathBuf, directory: &Path, tls_enabled: bool) -> AppState {
+    let mut config = Config {
+        data_dir: directory.into(),
+        ..Config::default()
+    };
+    config.tls.enabled = tls_enabled;
     let runtime = Runtime::with_vm_lifecycle_config(
-        Config {
-            data_dir: directory.into(),
-            ..Config::default()
-        },
+        config,
         VmLifecycleConfig {
             skip_vm_check: true,
             ..VmLifecycleConfig::default()

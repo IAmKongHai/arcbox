@@ -283,7 +283,13 @@ async fn prepare_assets(ctx: &DaemonContext) -> Result<assets::PreparedAssets> {
 async fn init_runtime(ctx: &DaemonContext) -> Result<Arc<Runtime>> {
     let config = effective_config(ctx)?;
     #[cfg(target_os = "macos")]
-    crate::self_setup::tls::prepare(ctx);
+    let tls_enabled = config.tls.enabled;
+    #[cfg(target_os = "macos")]
+    if tls_enabled {
+        crate::self_setup::tls::prepare(ctx);
+    } else {
+        crate::self_setup::tls::mark_disabled(ctx);
+    }
     let runtime = Arc::new(Runtime::new(config).context("Failed to create runtime")?);
     ctx.setup_state
         .set_effective_backend(runtime.effective_system_vm_backend().ok());
@@ -293,11 +299,15 @@ async fn init_runtime(ctx: &DaemonContext) -> Result<Arc<Runtime>> {
         .set(Arc::clone(&runtime))
         .map_err(|_| anyhow::anyhow!("init_runtime called twice"))?;
     #[cfg(target_os = "macos")]
-    crate::guest_trust::start(ctx, &runtime).await;
+    if tls_enabled {
+        crate::guest_trust::start(ctx, &runtime).await;
+    }
     #[cfg(target_os = "macos")]
     crate::machine_web::start(ctx, &runtime).await;
     #[cfg(target_os = "macos")]
-    crate::https_access::start(ctx, &runtime).await;
+    if tls_enabled {
+        crate::https_access::start(ctx, &runtime).await;
+    }
     // Armed before `init` for the same reason `early_runtime` is published
     // here: the VM reaches its ready state partway through the call below, so
     // a mirror started after it returns would report the VM down across the
